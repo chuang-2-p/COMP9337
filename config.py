@@ -1,0 +1,2 @@
+
+SHARE_INTERVAL = 3
