@@ -3,16 +3,24 @@ import time
 import socket
 import random
 import threading
-
-from crypto_utils import generate_ephid, ephid_to_hex, sha256_hex
+from bloom_utils import BloomFilter
+from crypto_utils import (
+    generate_ephid,
+    ephid_to_hex,
+    sha256_hex,
+    generate_dh_keypair,
+    compute_shared_secret,
+    compute_encid
+)
 from secret_sharing_utils import split_secret, reconstruct_secret
 from message import make_share_message, parse_message
 from config import SHARE_INTERVAL
+from bloom_utils import BloomFilter
 
 
 def validate_args(t, k, n, p):
     valid_t = [15, 18, 21, 24, 27, 30]
-    valid_p = [0, 10, 30, 40, 50, 60, 70]
+    valid_p = [30, 40, 50, 60, 70]
 
     if t not in valid_t:
         print("Error: t must be one of 15, 18, 21, 24, 27, 30")
@@ -37,7 +45,7 @@ def validate_args(t, k, n, p):
     return True
 
 
-def broadcast_shares(node_id, ephid_hash, shares, peer_port):
+def broadcast_shares(node_id, ephid_hash, shares, peer_port, dh_public_key):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
     print()
@@ -46,13 +54,13 @@ def broadcast_shares(node_id, ephid_hash, shares, peer_port):
 
     while True:
         for x, y_list in shares:
-            msg = make_share_message(node_id, ephid_hash, x, y_list)
+            msg = make_share_message(node_id, ephid_hash, x, y_list, dh_public_key)
             sock.sendto(msg, ("127.0.0.1", peer_port))
             print(f"sent share {x} to port {peer_port}")
             time.sleep(SHARE_INTERVAL)
 
 
-def receive_shares(node_id, p, k, listen_port, received_shares, reconstructed_hashes):
+def receive_shares(node_id, p, k, listen_port, received_shares, reconstructed_hashes, private_key, current_dbf):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("127.0.0.1", listen_port))
 
@@ -80,14 +88,18 @@ def receive_shares(node_id, p, k, listen_port, received_shares, reconstructed_ha
         ephid_hash = msg["ephid_hash"]
 
         if ephid_hash not in received_shares:
-            received_shares[ephid_hash] = {}
+            received_shares[ephid_hash] = {
+                "shares": {},
+                "dh_public_key": msg["dh_public_key"],
+                "sender_id": sender_id
+            }
 
         share_index = msg["share_index"]
         share_values = msg["share_values"]
 
-        if share_index not in received_shares[ephid_hash]:
-            received_shares[ephid_hash][share_index] = share_values
-            count = len(received_shares[ephid_hash])
+        if share_index not in received_shares[ephid_hash]["shares"]:
+            received_shares[ephid_hash]["shares"][share_index] = share_values
+            count = len(received_shares[ephid_hash]["shares"])
             print(f"received share {share_index} from {sender_id}, total = {count}")
 
             if count >= k and ephid_hash not in reconstructed_hashes:
@@ -95,7 +107,7 @@ def receive_shares(node_id, p, k, listen_port, received_shares, reconstructed_ha
                 print("Task 5")
                 print(f"enough shares received for {ephid_hash}")
 
-                recovered_ephid = reconstruct_secret(received_shares[ephid_hash], k)
+                recovered_ephid = reconstruct_secret(received_shares[ephid_hash]["shares"], k)
                 recovered_hash = sha256_hex(recovered_ephid)
 
                 print(f"recovered EphID = {ephid_to_hex(recovered_ephid)}")
@@ -103,6 +115,29 @@ def receive_shares(node_id, p, k, listen_port, received_shares, reconstructed_ha
 
                 if recovered_hash == ephid_hash:
                     print("hash check passed")
+
+                    peer_public_key = received_shares[ephid_hash]["dh_public_key"]
+                    shared_secret = compute_shared_secret(peer_public_key, private_key)
+                    encid = compute_encid(shared_secret, recovered_ephid)
+
+                    print()
+                    print("Task 6")
+                    print(f"peer public key = {peer_public_key}")
+                    print(f"shared secret = {shared_secret}")
+
+                    print()
+                    print("Task 7")
+                    print(f"EncID = {encid}")
+
+                    positions = current_dbf.add(encid)
+
+                    print()
+                    print("Task 8")
+                    print("EncID added to DBF")
+                    print(f"positions = {positions}")
+                    print(f"set bits count = {current_dbf.count_set_bits()}")
+                    print(f"first set bits = {current_dbf.get_first_set_bits()}")
+
                 else:
                     print("hash check failed")
 
@@ -133,6 +168,9 @@ def main():
     node_id = f"node_{int(time.time())}_{random.randint(100, 999)}"
     received_shares = {}
     reconstructed_hashes = set()
+    current_dbf = BloomFilter()
+
+    private_key, public_key = generate_dh_keypair()
 
     print("DIMY node started")
     print(f"node id = {node_id}")
@@ -144,6 +182,7 @@ def main():
     print(f"server port = {server_port}")
     print(f"listen port = {listen_port}")
     print(f"peer port = {peer_port}")
+    print(f"dh public key = {public_key}")
 
     ephid = generate_ephid()
     ephid_hash = sha256_hex(ephid)
@@ -165,12 +204,12 @@ def main():
 
     recv_thread = threading.Thread(
         target=receive_shares,
-        args=(node_id, p, k, listen_port, received_shares, reconstructed_hashes)
+        args=(node_id, p, k, listen_port, received_shares, reconstructed_hashes, private_key, current_dbf)
     )
     recv_thread.daemon = True
     recv_thread.start()
 
-    broadcast_shares(node_id, ephid_hash, shares, peer_port)
+    broadcast_shares(node_id, ephid_hash, shares, peer_port, public_key)
 
 
 if __name__ == "__main__":
