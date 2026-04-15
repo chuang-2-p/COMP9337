@@ -13,9 +13,12 @@ from crypto_utils import (
     compute_encid
 )
 from secret_sharing_utils import split_secret, reconstruct_secret
-from message import make_share_message, parse_message
+from message import (
+    make_share_message,
+    parse_message,
+    make_cbf_upload_message
+)
 from config import SHARE_INTERVAL
-from bloom_utils import BloomFilter
 
 
 def validate_args(t, k, n, p):
@@ -60,7 +63,108 @@ def broadcast_shares(node_id, ephid_hash, shares, peer_port, dh_public_key):
             time.sleep(SHARE_INTERVAL)
 
 
-def receive_shares(node_id, p, k, listen_port, received_shares, reconstructed_hashes, private_key, current_dbf):
+def combine_all_dbfs(dbf_list):
+    merged = BloomFilter()
+    for dbf in dbf_list:
+        merged.merge_from(dbf)
+    return merged
+
+
+def rotate_dbf_worker(t, dbf_state, dbf_lock, stop_event):
+    interval = t * 6
+    while not stop_event.wait(interval):
+        with dbf_lock:
+            dbf_state.append(BloomFilter())
+            if len(dbf_state) > 6:
+                dbf_state.pop(0)
+            count = len(dbf_state)
+
+        print()
+        print("Task 7-B")
+        print(f"new DBF created after {interval} seconds, total DBFs stored = {count}")
+
+
+def generate_qbf_worker(t, dbf_state, dbf_lock, cbf_uploaded_event, stop_event):
+    dt_seconds = t * 6 * 6
+    while not stop_event.wait(dt_seconds):
+        if cbf_uploaded_event.is_set():
+            print()
+            print("Task 9")
+            print("CBF already uploaded, stop generating QBFs")
+            return
+
+        with dbf_lock:
+            qbf = combine_all_dbfs(dbf_state)
+            dbf_count = len(dbf_state)
+            set_bits = qbf.count_set_bits()
+
+        print()
+        print("Task 8")
+        print(f"QBF generated from {dbf_count} DBF(s)")
+        print(f"QBF set bits count = {set_bits}")
+        print(f"QBF first set bits = {qbf.get_first_set_bits()}")
+
+
+def upload_cbf_to_server(server_ip, server_port, node_id, cbf):
+    payload = make_cbf_upload_message(node_id, cbf.to_base64())
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(10)
+        sock.connect((server_ip, server_port))
+        sock.sendall(payload)
+
+        recv_buf = b""
+        while b"\n" not in recv_buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            recv_buf += chunk
+
+    if not recv_buf:
+        return False, "no response from server"
+
+    response_line = recv_buf.split(b"\n", 1)[0]
+    response = parse_message(response_line)
+    if response.get("type") == "ack" and response.get("status") == "ok":
+        return True, response.get("detail", "uploaded")
+    return False, response.get("detail", "upload failed")
+
+
+def positive_report_worker(node_id, server_ip, server_port, dbf_state, dbf_lock, cbf_uploaded_event):
+    while True:
+        user_input = input().strip().lower()
+        if user_input != "positive":
+            continue
+
+        with dbf_lock:
+            cbf = combine_all_dbfs(dbf_state)
+            dbf_count = len(dbf_state)
+            set_bits = cbf.count_set_bits()
+
+        print()
+        print("Task 9")
+        print("positive report triggered")
+        print(f"CBF built from {dbf_count} DBF(s)")
+        print(f"CBF set bits count = {set_bits}")
+
+        ok, detail = upload_cbf_to_server(server_ip, server_port, node_id, cbf)
+        if ok:
+            cbf_uploaded_event.set()
+            print(f"server confirmation received: {detail}")
+        else:
+            print(f"CBF upload failed: {detail}")
+
+
+def receive_shares(
+    node_id,
+    p,
+    k,
+    listen_port,
+    received_shares,
+    reconstructed_hashes,
+    private_key,
+    dbf_state,
+    dbf_lock
+):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("127.0.0.1", listen_port))
 
@@ -129,14 +233,18 @@ def receive_shares(node_id, p, k, listen_port, received_shares, reconstructed_ha
                     print("Task 7")
                     print(f"EncID = {encid}")
 
-                    positions = current_dbf.add(encid)
+                    with dbf_lock:
+                        current_dbf = dbf_state[-1]
+                        positions = current_dbf.add(encid)
+                        dbf_count = len(dbf_state)
 
                     print()
-                    print("Task 8")
+                    print("Task 7-A")
                     print("EncID added to DBF")
+                    print(f"active DBF count = {dbf_count}")
                     print(f"positions = {positions}")
-                    print(f"set bits count = {current_dbf.count_set_bits()}")
-                    print(f"first set bits = {current_dbf.get_first_set_bits()}")
+                    print(f"active DBF set bits count = {current_dbf.count_set_bits()}")
+                    print(f"active DBF first set bits = {current_dbf.get_first_set_bits()}")
 
                 else:
                     print("hash check failed")
@@ -168,7 +276,10 @@ def main():
     node_id = f"node_{int(time.time())}_{random.randint(100, 999)}"
     received_shares = {}
     reconstructed_hashes = set()
-    current_dbf = BloomFilter()
+    dbf_state = [BloomFilter()]
+    dbf_lock = threading.Lock()
+    stop_event = threading.Event()
+    cbf_uploaded_event = threading.Event()
 
     private_key, public_key = generate_dh_keypair()
 
@@ -183,6 +294,7 @@ def main():
     print(f"listen port = {listen_port}")
     print(f"peer port = {peer_port}")
     print(f"dh public key = {public_key}")
+    print("Type 'positive' then Enter to upload CBF (Task 9)")
 
     ephid = generate_ephid()
     ephid_hash = sha256_hex(ephid)
@@ -204,12 +316,55 @@ def main():
 
     recv_thread = threading.Thread(
         target=receive_shares,
-        args=(node_id, p, k, listen_port, received_shares, reconstructed_hashes, private_key, current_dbf)
+        args=(
+            node_id,
+            p,
+            k,
+            listen_port,
+            received_shares,
+            reconstructed_hashes,
+            private_key,
+            dbf_state,
+            dbf_lock
+        )
     )
     recv_thread.daemon = True
     recv_thread.start()
 
-    broadcast_shares(node_id, ephid_hash, shares, peer_port, public_key)
+    rotate_thread = threading.Thread(
+        target=rotate_dbf_worker,
+        args=(t, dbf_state, dbf_lock, stop_event),
+        daemon=True
+    )
+    rotate_thread.start()
+
+    qbf_thread = threading.Thread(
+        target=generate_qbf_worker,
+        args=(t, dbf_state, dbf_lock, cbf_uploaded_event, stop_event),
+        daemon=True
+    )
+    qbf_thread.start()
+
+    positive_thread = threading.Thread(
+        target=positive_report_worker,
+        args=(node_id, server_ip, server_port, dbf_state, dbf_lock, cbf_uploaded_event),
+        daemon=True
+    )
+    positive_thread.start()
+
+    broadcast_thread = threading.Thread(
+        target=broadcast_shares,
+        args=(node_id, ephid_hash, shares, peer_port, public_key),
+        daemon=True
+    )
+    broadcast_thread.start()
+
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        stop_event.set()
+        print("\nNode stopped.")
 
 
 if __name__ == "__main__":
