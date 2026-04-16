@@ -33,3 +33,12 @@ def make_ack_message(status, detail):
         "detail": detail
     }
     return json.dumps(msg).encode() + b"\n"
+
+
+def make_qbf_query_message(node_id, qbf_b64):
+    msg = {
+        "type": "qbf_query",
+        "node_id": node_id,
+        "qbf_b64": qbf_b64
+    }
+    return json.dumps(msg).encode() + b"\n"

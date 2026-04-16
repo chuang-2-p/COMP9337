@@ -16,7 +16,8 @@ from secret_sharing_utils import split_secret, reconstruct_secret
 from message import (
     make_share_message,
     parse_message,
-    make_cbf_upload_message
+    make_cbf_upload_message,
+    make_qbf_query_message
 )
 from config import SHARE_INTERVAL
 
@@ -84,7 +85,16 @@ def rotate_dbf_worker(t, dbf_state, dbf_lock, stop_event):
         print(f"new DBF created after {interval} seconds, total DBFs stored = {count}")
 
 
-def generate_qbf_worker(t, dbf_state, dbf_lock, cbf_uploaded_event, stop_event):
+def generate_qbf_worker(
+    t,
+    dbf_state,
+    dbf_lock,
+    cbf_uploaded_event,
+    stop_event,
+    server_ip,
+    server_port,
+    node_id
+):
     dt_seconds = t * 6 * 6
     while not stop_event.wait(dt_seconds):
         if cbf_uploaded_event.is_set():
@@ -103,6 +113,24 @@ def generate_qbf_worker(t, dbf_state, dbf_lock, cbf_uploaded_event, stop_event):
         print(f"QBF generated from {dbf_count} DBF(s)")
         print(f"QBF set bits count = {set_bits}")
         print(f"QBF first set bits = {qbf.get_first_set_bits()}")
+
+        print()
+        print("Task 10-A")
+        print("sending QBF to backend server")
+        ok, result = query_qbf_risk(server_ip, server_port, node_id, qbf)
+        if not ok:
+            print(f"QBF query failed: {result.get('detail', 'unknown error')}")
+            continue
+
+        print()
+        print("Task 10-B")
+        if result.get("match"):
+            print("Risk analysis result: MATCHED (close contact with positive case)")
+            print(f"matched positive node = {result.get('matched_node_id', 'unknown')}")
+            print(f"overlap bits = {result.get('overlap_bits', 0)}")
+        else:
+            print("Risk analysis result: NO MATCH")
+            print(f"overlap bits = {result.get('overlap_bits', 0)}")
 
 
 def upload_cbf_to_server(server_ip, server_port, node_id, cbf):
@@ -127,6 +155,30 @@ def upload_cbf_to_server(server_ip, server_port, node_id, cbf):
     if response.get("type") == "ack" and response.get("status") == "ok":
         return True, response.get("detail", "uploaded")
     return False, response.get("detail", "upload failed")
+
+
+def query_qbf_risk(server_ip, server_port, node_id, qbf):
+    payload = make_qbf_query_message(node_id, qbf.to_base64())
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(10)
+        sock.connect((server_ip, server_port))
+        sock.sendall(payload)
+
+        recv_buf = b""
+        while b"\n" not in recv_buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            recv_buf += chunk
+
+    if not recv_buf:
+        return False, {"detail": "no response from server"}
+
+    response_line = recv_buf.split(b"\n", 1)[0]
+    response = parse_message(response_line)
+    if response.get("type") != "risk_result":
+        return False, {"detail": "unexpected response type"}
+    return True, response
 
 
 def positive_report_worker(node_id, server_ip, server_port, dbf_state, dbf_lock, cbf_uploaded_event):
@@ -340,7 +392,16 @@ def main():
 
     qbf_thread = threading.Thread(
         target=generate_qbf_worker,
-        args=(t, dbf_state, dbf_lock, cbf_uploaded_event, stop_event),
+        args=(
+            t,
+            dbf_state,
+            dbf_lock,
+            cbf_uploaded_event,
+            stop_event,
+            server_ip,
+            server_port,
+            node_id
+        ),
         daemon=True
     )
     qbf_thread.start()
